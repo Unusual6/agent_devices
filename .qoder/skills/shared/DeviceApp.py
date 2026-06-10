@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
-import gatewaySDKV2
+import shared.gatewaySDKV2 as gatewaySDKV2
 
 
 class DeviceApp:
@@ -55,12 +55,37 @@ class DeviceApp:
         return self.Online
 
     def wait_until_online(self, timeout: float = 8.0, interval: float = 0.5) -> bool:
-        """主动探测并等待设备 online 事件，直到超时。"""
+        """主动等待设备 online 事件，直到超时。
+
+        诊断日志会在以下情况输出提示：
+          - MQTT 服务器地址为空（O_DEVICES_SERVER_IP 未设置）
+          - 超时前从未收到任何 online 事件
+        """
+        # 快速诊断：serverIp 为空则 MQTT 不可能连接成功
+        server_ip = self.config.get("serverIp", "")
+        if not server_ip:
+            self.logInfo(
+                "⚠️ O_DEVICES_SERVER_IP 环境变量未设置，MQTT 无法连接！\n"
+                "   请执行: export O_DEVICES_SERVER_IP=<设备服务器IP>"
+            )
+
         deadline = time.time() + timeout
+        checked_at_least_once = False
         while time.time() < deadline:
             if self.Online:
                 return True
+            checked_at_least_once = True
             time.sleep(interval)
+
+        if checked_at_least_once and not self.Online:
+            self.logInfo(
+                f"❌ 设备 {self.config.get('devCode','?')[:12]}... 在 {timeout}s 内未上线。\n"
+                f"   可能原因:\n"
+                f"   1) O_DEVICES_SERVER_IP 未设置或错误 → 当前值: '{server_ip}'\n"
+                f"   2) 设备未通电或网络不通\n"
+                f"   3) MQTT 端口 {self.config.get('port','?')} 被防火墙拦截\n"
+                f"   4) productKey/devCode 不匹配"
+            )
         return self.Online
 
     def is_online(self) -> bool:

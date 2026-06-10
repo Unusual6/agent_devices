@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 from typing import Optional
 from pathlib import Path
 
+# ── 加载 .env ───────────────────────────────────
+from dotenv import load_dotenv, find_dotenv; load_dotenv(find_dotenv(raise_error_if_not_found=False))
+
 # Add skills root directory to path for shared imports
 _skills_root = Path(__file__).parent.parent.parent  # .qoder/skills
 if str(_skills_root) not in sys.path:

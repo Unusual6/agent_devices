@@ -2,7 +2,7 @@
 
 import time
 
-import MqttClient
+import shared.MqttClient as MqttClient
 
 client = None
 functions = {}
@@ -96,6 +96,28 @@ def close(topic):
     if client is not None:
         client.unsubscribe(topic)
         functions.pop(topic, None)
+
+
+def is_connected() -> bool:
+    """返回 MQTT 客户端是否已连接到 Broker。"""
+    global client
+    if client is None:
+        return False
+    return client.mqttClient.connected if client.mqttClient else False
+
+
+def get_server_info() -> dict:
+    """返回当前 MQTT 连接的服务端信息，用于诊断。"""
+    global client
+    if client is None or client.mqttClient is None:
+        return {"connected": False, "host": "N/A", "port": 0}
+    mc = client.mqttClient
+    return {
+        "connected": mc.connected,
+        "host": mc.broker,
+        "port": mc.port,
+        "client_id": mc.client_id,
+    }
 
 
 if __name__ == "__main__":

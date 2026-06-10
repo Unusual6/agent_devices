@@ -18,10 +18,12 @@ Key features:
   - New devices auto-discovered from .qoder/skills/
 """
 
-import sys, os
+import sys, os, importlib.util
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+_SKILLS_DIR = os.path.join(_PROJECT_ROOT, ".qoder", "skills")
 
 from typing import Annotated, Optional, Dict, Literal, Any, List
 from pydantic import BaseModel, Field
@@ -449,61 +451,155 @@ def Agent_node(state: ProgramState, config) -> ProgramState:
     return state
 
 
-def connect_server_node(state: ProgramState) -> ProgramState:
-    """Connect to the device server."""
-    try:
-        state.error_message = None
-        time.sleep(2)
-        # TODO: uncomment when hardware SDK is available
+def _load_steps_module(equipment_name: str):
+    """Dynamically load steps.py from the device skill directory.
 
-        state.connected = True  # Simulated for demo
-        first_device = state.equipment_names[0] if state.equipment_names else "unknown"
-        print(f"[connect_server] 设备 [{first_device}] 已连接 (模拟)")
-    except Exception as e:
-        state.connected = False
-        state.error_message = f"服务器连接失败: {str(e)}"
-        state.messages.append(AIMessage(content=f"❌ 服务器连接失败: {e}"))
-    return state
+    Returns the module object if found (must expose a ``run(params)`` function),
+    or None if the file does not exist.
+    """
+    steps_path = os.path.join(_SKILLS_DIR, equipment_name, "app", "steps.py")
+    if not os.path.isfile(steps_path):
+        print(f"[run_device] ⚠️ steps.py 不存在: {steps_path}")
+        return None
+
+    module_name = f"skills_steps.{equipment_name}"
+    spec = importlib.util.spec_from_file_location(module_name, steps_path)
+    if spec is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+
+    # Ensure ``shared/`` and ``app/`` directories are importable
+    skills_root = _SKILLS_DIR
+    app_dir = os.path.dirname(steps_path)
+    for p in (skills_root, app_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    spec.loader.exec_module(module)
+    if not hasattr(module, "run"):
+        print(f"[run_device] ⚠️ steps.py 缺少 run(params) 函数: {steps_path}")
+        return None
+    return module
 
 
 def run_device_node(state: ProgramState) -> ProgramState:
-    """Generic device execution node — works for any equipment.
+    """Serial multi-device execution — iterates all matched devices in order.
 
-    Reads equipment name and params from state, executes the experiment,
-    and appends the result to messages.
+    Flow:
+      1. Iterate over each device in ``state.equipment_names``
+      2. For each device, load its ``app/steps.py`` and call ``steps.run(params)``
+      3. Collect per-device results into ``state.all_results``
+      4. Abort on first failure (fail-fast)
     """
-    device_name = state.equipment_names[0] if state.equipment_names else "unknown"
-    params = state.equipment_params
+    all_names = state.equipment_names
+    if not all_names:
+        state.error_message = "没有匹配到任何设备"
+        state.messages.append(AIMessage(content="❌ 没有匹配到任何设备"))
+        state.connected = False
+        return state
 
-    try:
-        if state.created_at is None:
-            state.created_at = int(time.time() * 1000)
+    if state.created_at is None:
+        state.created_at = int(time.time() * 1000)
 
-        print(f"[run_device] 设备: {device_name}")
-        print(f"[run_device] 参数: {params}")
-        print(f"[run_device] thread_id: {state.thread_id}")
+    all_results: dict[str, dict] = {}
+    SEP = chr(0x2500) * 40
 
-        # TODO: replace with real hardware SDK dispatch
+    print(f"\n{SEP}")
+    print(f"[run_device] 串行执行 {len(all_names)} 个设备: {all_names}")
+    print(f"{SEP}")
 
-        state.error_message = None
-        state.finished_at = int(time.time() * 1000)
-        state.messages.append(
-            AIMessage(
-                content=(
-                    f"✅ 实验完成\n"
-                    f"设备: {device_name}\n"
-                    f"参数: {json.dumps(params, ensure_ascii=False)}"
+    for i, device_name in enumerate(all_names, 1):
+        params = state.all_params.get(device_name, {})
+        print(f"\n[run_device] [{i}/{len(all_names)}] 设备: {device_name}")
+        print(f"[run_device] [{i}/{len(all_names)}] 参数: {params}")
+
+        try:
+            steps_module = _load_steps_module(device_name)
+
+            if steps_module is None:
+                # No steps.py — fall back to simulated execution
+                print(f"[run_device] [{i}/{len(all_names)}] ⚠️ 无 steps.py，模拟执行")
+                all_results[device_name] = {
+                    "status": "simulated",
+                    "params": params,
+                }
+                state.messages.append(
+                    AIMessage(
+                        content=(
+                            f"✅ [{i}/{len(all_names)}] {device_name} — 模拟完成\n"
+                            f"参数: {json.dumps(params, ensure_ascii=False)}"
+                        )
+                    )
+                )
+            else:
+                result = steps_module.run(params)
+
+                if result.get("success"):
+                    result_data = result.get("result")
+                    result_str = (
+                        json.dumps(result_data, ensure_ascii=False)
+                        if isinstance(result_data, (dict, list))
+                        else str(result_data)
+                    )
+                    all_results[device_name] = {
+                        "status": "success",
+                        "params": params,
+                        "result": result_data,
+                    }
+                    state.messages.append(
+                        AIMessage(
+                            content=(
+                                f"✅ [{i}/{len(all_names)}] {device_name} — 执行完成\n"
+                                f"参数: {json.dumps(params, ensure_ascii=False)}\n"
+                                f"结果: {result_str}"
+                            )
+                        )
+                    )
+                else:
+                    # Device returned failure → abort the entire pipeline
+                    error = result.get("error", "未知错误")
+                    all_results[device_name] = {
+                        "status": "failed",
+                        "error": str(error),
+                    }
+                    state.error_message = (
+                        f"设备 [{device_name}] (第 {i}/{len(all_names)} 个) 执行失败: {error}"
+                    )
+                    state.messages.append(
+                        AIMessage(
+                            content=f"❌ [{i}/{len(all_names)}] {device_name} — 执行失败: {error}"
+                        )
+                    )
+                    print(f"[run_device] ❌ 流水线中断于设备 [{device_name}]，后续设备不再执行")
+                    break
+
+        except Exception as e:
+            all_results[device_name] = {
+                "status": "error",
+                "error": str(e),
+            }
+            state.error_message = (
+                f"设备 [{device_name}] (第 {i}/{len(all_names)} 个) 执行异常: {str(e)}"
+            )
+            state.messages.append(
+                AIMessage(
+                    content=f"❌ [{i}/{len(all_names)}] {device_name} — 执行异常: {e}"
                 )
             )
-        )
+            print(f"[run_device] ❌ 流水线中断于设备 [{device_name}]，后续设备不再执行")
+            break
 
-    except Exception as e:
-        state.error_message = f"设备 [{device_name}] 执行失败: {str(e)}"
-        state.messages.append(
-            AIMessage(content=f"❌ 设备 [{device_name}] 执行失败: {e}")
-        )
-
+    # Final summary
+    state.finished_at = int(time.time() * 1000)
     state.connected = False
+
+    completed = sum(1 for r in all_results.values() if r.get("status") in ("success", "simulated"))
+    print(f"\n{SEP}")
+    print(f"[run_device] 执行完毕: {completed}/{len(all_names)} 成功")
+    if state.error_message:
+        print(f"[run_device] 错误: {state.error_message}")
+    print(f"{SEP}\n")
+
     return state
 
 
@@ -517,15 +613,8 @@ def route_after_agent(state: ProgramState) -> str:
 
 
 def route_after_human(state: ProgramState) -> str:
-    """After human confirm: confirmed → connect_server, else → END."""
+    """After human confirm: confirmed → human_confirm, else → END."""
     if state.human_confirmed and state.intent == "start":
-        return "connect_server"
-    return END
-
-
-def route_by_equipment(state: ProgramState) -> str:
-    """Route to device execution if equipment is identified, else end."""
-    if state.equipment_names:
         return RUN_DEVICE_NODE
     return END
 
@@ -546,13 +635,11 @@ def build_graph() -> StateGraph:
 
     builder.add_node("Agent", Agent_node)
     builder.add_node("human_confirm", human_confirm_node)
-    builder.add_node("connect_server", connect_server_node)
     builder.add_node(RUN_DEVICE_NODE, run_device_node)
 
     builder.add_edge(START, "Agent")
     builder.add_conditional_edges("Agent", route_after_agent, ["human_confirm", END])
-    builder.add_conditional_edges("human_confirm", route_after_human, ["connect_server", END])
-    builder.add_conditional_edges("connect_server", route_by_equipment, [RUN_DEVICE_NODE, END])
+    builder.add_conditional_edges("human_confirm", route_after_human, [RUN_DEVICE_NODE, END])
     builder.add_edge(RUN_DEVICE_NODE, END)
 
     return builder
