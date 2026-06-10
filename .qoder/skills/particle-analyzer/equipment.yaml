@@ -1,0 +1,124 @@
+# Equipment metadata for particle analyzer
+
+name: particle-analyzer
+description: 粒径分析仪（Particle Size Analyzer / DLS）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "GranulometerApp"
+  app_file: "granulometerApp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/granulometerApp.py)
+iot_config:
+  productKey: "d4bEH57y3sPsE8tD"
+  devCode: "A31D"
+  port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+services:
+  - start: "启动粒径分析仪检测"
+  - get_status: "获取设备状态"
+
+event_handlers:
+  granulometerDataSave: "粒径分析仪数据保存完成回调"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 粒径
+  - 粒度
+  - DLS
+  - zeta
+
+primary_keywords:
+  - 粒径分析
+  - 粒度检测
+  - DLS
+  - 动态光散射
+  - zeta电位
+  - 纳米颗粒
+  - 粒径仪
+
+secondary_keywords:
+  - 光散射
+  - 纳米颗粒表征
+  - 微米颗粒
+  - 粒径分布
+  - PDI
+  - 多分散指数
+
+categories:
+  - 表征
+  - 纳米技术
+
+conflicting_equipment: []
+
+typical_experiments:
+  - 纳米颗粒粒径分析
+  - 蛋白质聚集检测
+  - 脂质体表征
+  - Zeta电位测量
+  - 聚合物微球表征
+
+# Parameter assignment rules
+parameter_rules:
+  measurement_mode:
+    type: keyword_inference
+    rules:
+      - keywords: ["DLS", "动态光散射"]
+        value: "DLS"
+      - keywords: ["Zeta", "zeta电位"]
+        value: "Zeta"
+      - keywords: ["SLS", "静态光散射"]
+        value: "SLS"
+    default: "DLS"
+
+  sample_type:
+    type: keyword_inference
+    rules:
+      - keywords: ["纳米颗粒", "nanoparticle"]
+        value: "nanoparticle"
+      - keywords: ["蛋白质", "protein"]
+        value: "protein"
+      - keywords: ["脂质体", "liposome"]
+        value: "liposome"
+      - keywords: ["聚合物", "微球", "beads"]
+        value: "polymer_beads"
+    default: "nanoparticle"
+
+  dispersant:
+    type: keyword_inference
+    rules:
+      - keywords: ["水", "water"]
+        value: "water"
+      - keywords: ["PBS"]
+        value: "PBS"
+      - keywords: ["乙醇", "ethanol"]
+        value: "ethanol"
+      - keywords: ["缓冲液", "buffer"]
+        value: "buffer"
+    default: "water"
+
+  temperature:
+    type: default_value
+    default: "25°C"
+    note: "Standard measurement temperature"
+
+  equilibration_time:
+    type: default_value
+    default: "2 min"
+
+  measurement_runs:
+    type: default_value
+    default: 3
+    note: "Number of measurement repetitions"
+
+  sample_concentration:
+    type: default_value
+    default: "0.1-1 mg/mL"
+    note: "Optimal concentration range for DLS"

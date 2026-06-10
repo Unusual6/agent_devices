@@ -1,0 +1,40 @@
+# Equipment Metadata Template
+# Copy this file to your equipment directory and customize it
+
+# Equipment name (required)
+name: my-equipment
+
+# Equipment description (required)
+description: My equipment description
+
+# Primary keywords - high confidence matches (score +3)
+# Use these for keywords that strongly indicate this equipment
+primary_keywords:
+  - keyword1
+  - keyword2
+  - keyword3
+
+# Secondary keywords - lower confidence matches (score +1)
+# Use these for keywords that might indicate this equipment
+secondary_keywords:
+  - keyword4
+  - keyword5
+
+# Categories - medium confidence matches (score +2)
+# Use these for broader category terms
+categories:
+  - category1
+  - category2
+
+# Conflicting equipment - disambiguation rules
+# List equipment that might be confused with this one
+conflicting_equipment: []
+# Example:
+# conflicting_equipment:
+#   - other-equipment-name
+
+# Typical experiments (for documentation only)
+# This helps users understand what this equipment is used for
+typical_experiments:
+  - experiment1
+  - experiment2

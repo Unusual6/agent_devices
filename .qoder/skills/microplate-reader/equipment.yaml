@@ -1,0 +1,137 @@
+# Equipment metadata for microplate-reader
+# This file defines how to match this equipment from experiment descriptions
+
+name: microplate-reader
+description: 酶标仪（Microplate Reader / ELISA）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "ElisaApp"
+  app_file: "elisaApp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/elisaApp.py)
+iot_config:
+  synergyLx:
+    productKey: "KbdFFK4FBZtSF3Hx"
+    devCode: "CBD108CEC77724073B1BDB286E79B9463"
+    port: 18831
+  synergyH1:
+    productKey: "KbdFFK4FBZtSF3Hx"
+    devCode: "CBD108CEC77724073B1BDB286E79B9463"
+    port: 18831
+  bj_synergyH1:
+    productKey: "KbdFFK4FBZtSF3Hx"
+    devCode: "CBD108CEC77724073B1BDB286E79B9463"
+    port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+services:
+  - start: "启动酶标仪检测"
+  - get_status: "获取设备状态"
+  - get_data: "获取检测数据"
+
+event_handlers:
+  elisaDataSave: "酶标仪数据保存完成回调"
+  granulometerDataSave: "粒径分析仪数据保存完成回调"
+
+# Quick keywords for Phase 1 fast screening (loaded initially)
+# These should be high-confidence terms that appear in description
+quick_keywords:
+  - 酶标仪
+  - ELISA
+  - 酶标板
+  - 96孔板
+
+# Primary keywords - high confidence matches (score +3)
+primary_keywords:
+  - 酶标仪
+  - 酶标板
+  - microplate reader
+  - plate reader
+  - ELISA
+  - OD值
+  - 吸光度
+  - 96孔板
+  - 384孔板
+  - TMB
+  - MTT
+  - CCK-8
+  - BCA
+  - Bradford
+
+# Secondary keywords - lower confidence matches (score +1)
+secondary_keywords:
+  - 450nm
+  - 570nm
+  - 562nm
+  - 630nm
+  - 终止液
+  - 显色
+  - 标准曲线
+  - CellTiter-Glo
+  - 化学发光
+  - 荧光素酶
+
+# Categories - medium confidence matches (score +2)
+categories:
+  - 光学检测
+  - 吸光度
+  - 荧光
+  - 化学发光
+
+# Conflicting equipment - disambiguation rules
+conflicting_equipment:
+  - spectrophotometer
+
+# Typical experiments (for documentation)
+typical_experiments:
+  - ELISA
+  - 蛋白定量
+  - 细胞活力检测
+  - 报告基因检测
+  - 细胞毒性检测
+
+# Parameter assignment rules
+parameter_rules:
+  read_mode:
+    type: keyword_inference
+    rules:
+      - keywords: ["elisa", "mtt", "bca", "cck-8", "bradford", "吸光度"]
+        value: "absorbance"
+      - keywords: ["荧光", "fluorescence", "gfp", "rfp"]
+        value: "fluorescence"
+      - keywords: ["化学发光", "luminescence", "luciferase", "celltiter-glo"]
+        value: "luminescence"
+    default: "absorbance"
+
+  wavelength_primary:
+    type: from_extracted
+    source: "wavelength"
+    index: 0
+    suffix: " nm"
+    fallback: "450 nm"
+
+  wavelength_reference:
+    type: from_extracted
+    source: "wavelength"
+    index: 1
+    suffix: " nm"
+    fallback: "630 nm"
+
+  plate_type:
+    type: default_value
+    default: "96-well"
+
+  shaking:
+    type: default_value
+    default: "moderate"
+
+  temperature:
+    type: default_value
+    default: "room temperature"

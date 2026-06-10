@@ -1,0 +1,562 @@
+"""LangGraph workflow for experiment device dispatch.
+
+Hybrid matching: rule-based keyword scoring → LLM validation → Human-in-the-loop.
+Prevents hallucination by limiting LLM choices to devices registered in .qoder/skills/.
+
+Flow:
+  1. Agent_node:        rule-based keyword matching → LLM validation (constrained pool)
+  2. human_confirm_node: HITL — confirm or modify matched devices + params (y/n/corrections)
+  3. connect_server:    connect to device server
+  4. run_device:        generic device execution
+
+Key features:
+  - Phase 1: EquipmentMatcher keyword scoring — fast, deterministic, zero hallucination
+  - Phase 2: LLM validates/corrects rule matches — device pool injected into prompt
+  - Human-in-the-loop: confirm (y) / reject (n) / modify devices + params
+  - Device names validated against registry before acceptance (anti-hallucination)
+  - Parameters auto-extracted via ParameterExtractor (rule-based, not LLM)
+  - New devices auto-discovered from .qoder/skills/
+"""
+
+import sys, os
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from typing import Annotated, Optional, Dict, Literal, Any, List
+from pydantic import BaseModel, Field
+from langgraph.graph import StateGraph, END, START
+from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
+import time, json, uuid
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import AnyMessage, AIMessage, SystemMessage, HumanMessage
+
+from src.utils import JSONParseError, parse_json_from_response
+from match_devices.matcher import EquipmentMatcher
+from match_devices.detail_loader import DetailLoader
+
+# --- LLM (Phase 2 fallback only — constrained to device pool) ---
+LLM = ChatOpenAI(
+    model=os.getenv("XDL_LLM_MODEL"),
+    api_key=os.getenv("XDL_LLM_API_KEY"),
+    openai_api_base=os.getenv("XDL_LLM_API_BASE"),
+    temperature=0.1,
+)
+
+# --- Rule-based matcher + detail loader (Phase 1) ---
+_matcher = EquipmentMatcher()
+_loader = DetailLoader(skills_dir=str(_matcher.skills_dir))
+
+# Dynamic node name for the generic device runner
+RUN_DEVICE_NODE = "run_device"
+
+
+# ====================== State ======================
+class ProgramState(BaseModel):
+    """Workflow state: stores experiment plan, equipment routing, and results."""
+
+    # Conversation
+    messages: Annotated[list[AnyMessage], add_messages]
+
+    # Intent & routing
+    intent: Literal["start", "not_start"] = None
+    equipment_names: List[str] = Field(
+        default_factory=list,
+        description="Identified equipment skill names in workflow order",
+    )
+    experiment_plan: Optional[str] = Field(
+        default=None, description="Serialized ExperimentPlan JSON"
+    )
+    equipment_params: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Extracted params for the primary equipment",
+    )
+    all_params: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-device extracted params (keyed by equipment name)",
+    )
+
+    # Human-in-the-loop
+    human_confirmed: bool = Field(
+        default=False, description="Human has confirmed the device/param plan"
+    )
+
+    # Device connection
+    connected: bool = False
+
+    # Session
+    thread_id: Optional[str] = None
+    start_from_configurable: Optional[bool] = Field(
+        default=False, description="Started via configurable"
+    )
+
+    # Logging
+    error_message: Optional[str] = Field(default=None, description="Error info")
+    created_at: Optional[int] = Field(default=None, description="Experiment start time (ms)")
+    finished_at: Optional[int] = Field(default=None, description="Experiment end time (ms)")
+    ai4s_request_id: Optional[str] = Field(default=None, description="Request ID")
+
+
+# ====================== Nodes ======================
+
+# --- Helper: 构建 LLM 设备池文本 ---
+
+def _build_device_pool_text(registry: dict) -> str:
+    """将 EquipmentMatcher.registry 格式化为 LLM prompt 可用的设备列表。"""
+    lines: list[str] = []
+    for name, meta in registry.items():
+        lines.append(f"- **{name}**: {meta.description}")
+        if meta.typical_experiments:
+            lines.append(f"  典型实验: {', '.join(meta.typical_experiments)}")
+        kw_preview = meta.primary_keywords[:6]
+        if kw_preview:
+            lines.append(f"  关键词: {', '.join(kw_preview)}")
+    return "\n".join(lines)
+
+
+def _validate_equipment_names(names: list[str], registry: dict) -> list[str]:
+    """过滤 LLM 输出，只保留在 registry 中存在的设备名 — 防止幻觉。"""
+    return [n for n in names if n in registry]
+
+
+def _build_validation_prompt(rule_names: list[str], device_pool: str, user_input: str) -> str:
+    """构建「规则校验」模式的 LLM prompt：让 LLM 判断规则匹配是否合理。"""
+    rule_list = "\n".join(f"  - {n}" for n in rule_names)
+    return f"""你是实验设备匹配验证器。你必须**仅从以下设备池**中选择，绝对不要编造或猜测设备名称。
+
+## 用户输入
+{user_input}
+
+## 规则系统匹配结果（待校验）
+{rule_list}
+
+## 完整设备池（仅限以下设备）
+{device_pool}
+
+## 任务
+判断规则系统的匹配是否合理。
+- 如果匹配正确 → rule_match_valid=true，equipment_names 保持规则结果
+- 如果部分错误（多选了、漏选了、选错了） → rule_match_valid=false，equipment_names 更正为正确结果
+- equipment_names 只能填上面设备池中列出的设备名，不要编造
+- 如果用户输入完全不涉及实验 → rule_match_valid=false，equipment_names=[]
+
+## 输出（纯 JSON，不要包含其他文字）
+{{"rule_match_valid":true|false,"equipment_names":["设备名",...],"reason":"一句中文判断理由"}}
+"""
+
+
+def _build_selection_prompt(device_pool: str, user_input: str) -> str:
+    """构建「设备选取」模式的 LLM prompt：规则未匹配时让 LLM 从池中选。"""
+    return f"""你是实验设备意图解析器。你必须**仅从以下设备池**中选择，绝对不要编造或猜测设备名称。
+
+## 用户输入
+{user_input}
+
+## 可用设备池（仅限以下设备）
+{device_pool}
+
+## 任务
+- 用户输入涉及上述设备的实验 → equipment_names 从池中选
+- 用户输入不涉及实验（闲聊、问询） → equipment_names=[]
+- equipment_names 只能填上面设备池中列出的设备名，不要编造
+- 匹配不到任何设备 → equipment_names=[]
+
+## 输出（纯 JSON，不要包含其他文字）
+{{"equipment_names":["设备名",...],"reason":"一句中文理由"}}
+"""
+
+
+def _populate_params_and_plan(
+    state: ProgramState, user_input: str, equipment_names: list[str], match_method: str
+) -> None:
+    """根据最终设备列表提取参数并填充 experiment_plan。"""
+    state.intent = "start"
+    state.equipment_names = equipment_names
+
+    details = _loader.load_all_matched(equipment_names)
+    all_params: dict[str, dict] = {}
+    for name, detail in details.items():
+        params = _loader.extract_params(user_input, detail)
+        if params:
+            all_params[name] = params
+    state.all_params = all_params
+    state.equipment_params = all_params.get(equipment_names[0], {}) if equipment_names else {}
+
+    state.experiment_plan = json.dumps({
+        "raw_input": user_input,
+        "match_method": match_method,
+        "equipment_names": equipment_names,
+        "all_params": all_params,
+    }, ensure_ascii=False)
+
+
+# --- Human-in-the-loop: 确认/修改设备与参数 ---
+
+# 展示用的分隔线常量
+_HL = chr(0x2500) * 60
+
+
+def _format_confirm_display(state: ProgramState) -> str:
+    """格式化人工确认界面：展示匹配到的设备及参数。"""
+    plan = json.loads(state.experiment_plan) if state.experiment_plan else {}
+    match_method = plan.get("match_method", "unknown")
+    all_params = state.all_params
+
+    method_label = {
+        "rule_validated": "规则匹配 + LLM 确认",
+        "llm_corrected": "规则匹配 → LLM 纠正",
+        "llm_selected": "LLM 从池中选取",
+    }.get(match_method, match_method)
+
+    lines = [
+        f"\n{_HL}",
+        "\U0001f916 实验设备匹配结果（待人工确认）",
+        f"{_HL}",
+        f"匹配方式: {method_label}",
+        "",
+    ]
+
+    for i, name in enumerate(state.equipment_names, 1):
+        meta = _matcher.registry.get(name)
+        desc = meta.description if meta else name
+        lines.append(f"  [{i}] {name} — {desc}")
+        params = all_params.get(name, {})
+        if params:
+            param_str = ", ".join(f"{k}={v}" for k, v in params.items())
+            lines.append(f"      参数: {param_str}")
+        else:
+            lines.append(f"      参数: (使用默认值)")
+        lines.append("")
+
+    lines.append(_HL)
+    lines.append("输入 y 确认  /  n 拒绝  /  或输入新设备列表修改（逗号分隔）")
+    lines.append("> ")
+
+    return "\n".join(lines)
+
+
+def _apply_human_corrections(
+    state: ProgramState, corrections: str, registry: dict
+) -> None:
+    """解析人工修正输入：提取设备名 + 可选参数覆盖。
+
+    格式:
+      "centrifuge,microplate-reader"         → 替换设备列表
+      "centrifuge;speed=5000,temp=4"          → 替换设备 + 覆盖参数
+      "centrifuge,microplate-reader|speed=5"  → 多设备 + 覆盖首个设备参数（| 分隔）
+    """
+    corrections = corrections.strip()
+
+    # 分离参数覆盖（| 之后的部分）
+    if "|" in corrections:
+        equip_part, param_part = corrections.split("|", 1)
+    elif ";" in corrections:
+        equip_part, param_part = corrections.split(";", 1)
+    else:
+        equip_part = corrections
+        param_part = ""
+
+    # 解析设备名
+    raw_names = [n.strip() for n in equip_part.split(",") if n.strip()]
+    new_names = _validate_equipment_names(raw_names, registry)
+    rejected = [n for n in raw_names if n not in registry]
+    if rejected:
+        print(f"[human_confirm] ⚠️ 无效设备名已忽略: {rejected}")
+
+    if not new_names:
+        print("[human_confirm] ⚠️ 没有有效设备名，保持原匹配不变")
+        return
+
+    # 重新提取参数
+    user_input = state.messages[-1].content if state.messages else ""
+    _populate_params_and_plan(state, str(user_input), new_names, "human_corrected")
+
+    # 应用参数覆盖
+    if param_part:
+        overrides: dict[str, str] = {}
+        for pair in param_part.split(","):
+            pair = pair.strip()
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                overrides[k.strip()] = v.strip()
+        if overrides:
+            # 覆盖到主设备的参数
+            primary = state.equipment_params.copy()
+            primary.update(overrides)
+            state.equipment_params = primary
+            if state.equipment_names:
+                state.all_params[state.equipment_names[0]] = primary
+            # 同步更新 experiment_plan
+            plan = json.loads(state.experiment_plan) if state.experiment_plan else {}
+            plan["all_params"] = dict(state.all_params)
+            plan["match_method"] = "human_corrected"
+            state.experiment_plan = json.dumps(plan, ensure_ascii=False)
+
+    print(f"[human_confirm] 🔄 用户修正设备: {state.equipment_names}")
+
+
+# --- Human confirm node ---
+
+def human_confirm_node(state: ProgramState) -> ProgramState:
+    """Human-in-the-loop：展示匹配结果，等待人工确认或修改。
+
+    用户输入:
+      y / yes         → 确认，继续执行
+      n / no          → 拒绝，终止实验
+      <设备列表>       → 替换设备（逗号分隔），可选参数覆盖
+                        例: centrifuge;speed=5000,temp=4
+    """
+    display = _format_confirm_display(state)
+
+    # LangGraph interrupt：图在此暂停，等待外部 Command(resume=...)
+    human_input = interrupt(display)
+
+    response = str(human_input).strip().lower()
+
+    if response in ("y", "yes"):
+        state.human_confirmed = True
+        print(f"[human_confirm] ✅ 用户确认，设备: {state.equipment_names}")
+
+    elif response in ("n", "no"):
+        state.human_confirmed = False
+        state.intent = "not_start"
+        print("[human_confirm] ❌ 用户拒绝，终止实验")
+
+    elif response:
+        # 用户输入了修正内容
+        _apply_human_corrections(state, response, _matcher.registry)
+        state.human_confirmed = True
+
+    else:
+        # 空输入 → 默认拒绝
+        state.human_confirmed = False
+        state.intent = "not_start"
+        print("[human_confirm] ⚠️ 空输入，默认拒绝")
+
+    return state
+
+
+# --- Agent node: 规则初筛 → LLM 校验 ---
+
+def Agent_node(state: ProgramState, config) -> ProgramState:
+    """规则初筛 → LLM 校验：规则匹配结果由 LLM 判断是否合理。
+
+    Flow:
+      1. EquipmentMatcher 规则匹配 → candidate devices
+      2. LLM 校验规则结果是否合理 → 确认 / 纠正
+         - 规则命中 + LLM 认可 → match_method="rule_validated"
+         - 规则命中 + LLM 纠正 → match_method="llm_corrected"
+         - 规则未命中 + LLM 选取 → match_method="llm_selected"
+      3. 最终设备名经 _validate_equipment_names 硬过滤（防幻觉）
+      4. 参数由 ParameterExtractor 提取（不是 LLM）
+    """
+    user_input = state.messages[-1].content
+    state.thread_id = config["configurable"]["thread_id"]
+    state.start_from_configurable = config["configurable"].get("start_from_configurable", False)
+    state.created_at = int(time.time() * 1000)
+    state.finished_at = None
+
+    print(f"[Agent_node] 当前执行ID: {state.thread_id}")
+    print(f"[Agent_node] 用户输入: {user_input}")
+
+    # Shortcut: configurable direct start
+    if state.start_from_configurable:
+        state.intent = "start"
+        print("[Agent_node] 从 configurable 直接启动")
+        return state
+
+    # ================================================================
+    # Phase 1: Rule-based keyword matching
+    # ================================================================
+    results = _matcher.match(user_input, top_k=3, min_score=1)
+    rule_names = [r.equipment.name for r in results] if results else []
+
+    # ================================================================
+    # Phase 2: LLM 校验规则匹配是否合理 / 从池中选取
+    # ================================================================
+    registry = _matcher.registry
+    device_pool = _build_device_pool_text(registry)
+
+    if rule_names:
+        system_prompt = _build_validation_prompt(rule_names, device_pool, user_input)
+        mode_label = "校验"
+    else:
+        system_prompt = _build_selection_prompt(device_pool, user_input)
+        mode_label = "选取"
+
+    print(f"[Agent_node] 规则匹配: {rule_names if rule_names else '无'}")
+    print(f"[Agent_node] 启动 LLM {mode_label}...")
+
+    msgs = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=f"用户输入：{user_input}"),
+    ]
+    state.ai4s_request_id = state.thread_id + "$$" + config["configurable"].get("ai4s_request_id", "")
+    resp = LLM.invoke(
+        msgs,
+        extra_headers={"ai4s_request_id": state.ai4s_request_id or ""},
+    )
+    raw = resp.content
+    if not isinstance(raw, str):
+        raw = str(raw) if raw is not None else ""
+
+    try:
+        print("===" * 20, raw)
+        data = parse_json_from_response(raw)
+
+        if rule_names:
+            # 校验模式：LLM 判断规则匹配是否合理
+            rule_valid = data.get("rule_match_valid", False)
+            reason = data.get("reason", "")
+            if rule_valid:
+                # ✅ LLM 认可规则匹配
+                _populate_params_and_plan(state, user_input, rule_names, "rule_validated")
+                print(f"[Agent_node] [LLM 校验] ✅ 规则匹配合理: {rule_names}")
+            else:
+                # ❌ LLM 认为规则匹配有问题 → 用 LLM 纠正后的结果
+                raw_names = data.get("equipment_names", [])
+                corrected = _validate_equipment_names(raw_names, registry)
+                rejected = [n for n in raw_names if n not in registry]
+                if rejected:
+                    print(f"[Agent_node] [LLM 校验] ⚠️ 拒绝幻觉设备名: {rejected}")
+                if corrected:
+                    _populate_params_and_plan(state, user_input, corrected, "llm_corrected")
+                    print(f"[Agent_node] [LLM 校验] 🔄 规则匹配被纠正: {rule_names} → {corrected}")
+                    print(f"[Agent_node] [LLM 校验] 理由: {reason}")
+                else:
+                    state.intent = "not_start"
+                    print(f"[Agent_node] [LLM 校验] ❌ 规则不匹配且无有效替代设备")
+        else:
+            # 选取模式：规则未命中，LLM 从池中选
+            raw_names = data.get("equipment_names", [])
+            selected = _validate_equipment_names(raw_names, registry)
+            rejected = [n for n in raw_names if n not in registry]
+            if rejected:
+                print(f"[Agent_node] [LLM 选取] ⚠️ 拒绝幻觉设备名: {rejected}")
+            if selected:
+                _populate_params_and_plan(state, user_input, selected, "llm_selected")
+                print(f"[Agent_node] [LLM 选取] 设备: {selected}")
+                print(f"[Agent_node] [LLM 选取] 参数: {state.equipment_params}")
+            else:
+                state.intent = "not_start"
+                print(f"[Agent_node] [LLM 选取] 未匹配到任何设备")
+
+    except JSONParseError:
+        state.intent = "not_start"
+        print(f"[Agent_node] [LLM {mode_label}] JSON 解析失败")
+
+    return state
+
+
+def connect_server_node(state: ProgramState) -> ProgramState:
+    """Connect to the device server."""
+    try:
+        state.error_message = None
+        time.sleep(2)
+        # TODO: uncomment when hardware SDK is available
+
+        state.connected = True  # Simulated for demo
+        first_device = state.equipment_names[0] if state.equipment_names else "unknown"
+        print(f"[connect_server] 设备 [{first_device}] 已连接 (模拟)")
+    except Exception as e:
+        state.connected = False
+        state.error_message = f"服务器连接失败: {str(e)}"
+        state.messages.append(AIMessage(content=f"❌ 服务器连接失败: {e}"))
+    return state
+
+
+def run_device_node(state: ProgramState) -> ProgramState:
+    """Generic device execution node — works for any equipment.
+
+    Reads equipment name and params from state, executes the experiment,
+    and appends the result to messages.
+    """
+    device_name = state.equipment_names[0] if state.equipment_names else "unknown"
+    params = state.equipment_params
+
+    try:
+        if state.created_at is None:
+            state.created_at = int(time.time() * 1000)
+
+        print(f"[run_device] 设备: {device_name}")
+        print(f"[run_device] 参数: {params}")
+        print(f"[run_device] thread_id: {state.thread_id}")
+
+        # TODO: replace with real hardware SDK dispatch
+
+        state.error_message = None
+        state.finished_at = int(time.time() * 1000)
+        state.messages.append(
+            AIMessage(
+                content=(
+                    f"✅ 实验完成\n"
+                    f"设备: {device_name}\n"
+                    f"参数: {json.dumps(params, ensure_ascii=False)}"
+                )
+            )
+        )
+
+    except Exception as e:
+        state.error_message = f"设备 [{device_name}] 执行失败: {str(e)}"
+        state.messages.append(
+            AIMessage(content=f"❌ 设备 [{device_name}] 执行失败: {e}")
+        )
+
+    state.connected = False
+    return state
+
+
+# ====================== Routing ======================
+
+def route_after_agent(state: ProgramState) -> str:
+    """After Agent: intent=start → human confirm, else → END."""
+    if state.intent == "start":
+        return "human_confirm"
+    return END
+
+
+def route_after_human(state: ProgramState) -> str:
+    """After human confirm: confirmed → connect_server, else → END."""
+    if state.human_confirmed and state.intent == "start":
+        return "connect_server"
+    return END
+
+
+def route_by_equipment(state: ProgramState) -> str:
+    """Route to device execution if equipment is identified, else end."""
+    if state.equipment_names:
+        return RUN_DEVICE_NODE
+    return END
+
+
+# ====================== Build Graph ======================
+
+def build_graph() -> StateGraph:
+    """Build the LangGraph workflow.
+
+    Flow:
+      START → Agent → human_confirm → connect_server → run_device → END
+
+    To add a new device: simply register it in .qoder/skills/.
+    The dispatcher auto-discovers it via EquipmentRegistry.
+    No code changes needed here — all devices share the same run_device node.
+    """
+    builder = StateGraph(ProgramState)
+
+    builder.add_node("Agent", Agent_node)
+    builder.add_node("human_confirm", human_confirm_node)
+    builder.add_node("connect_server", connect_server_node)
+    builder.add_node(RUN_DEVICE_NODE, run_device_node)
+
+    builder.add_edge(START, "Agent")
+    builder.add_conditional_edges("Agent", route_after_agent, ["human_confirm", END])
+    builder.add_conditional_edges("human_confirm", route_after_human, ["connect_server", END])
+    builder.add_conditional_edges("connect_server", route_by_equipment, [RUN_DEVICE_NODE, END])
+    builder.add_edge(RUN_DEVICE_NODE, END)
+
+    return builder
+
+
+graph_builder = build_graph()
+graph = graph_builder.compile()

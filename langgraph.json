@@ -1,0 +1,11 @@
+{
+  "dependencies": [
+    "."
+  ],
+  "graphs": {
+
+    "plate_reader": "./src/laga_device.py:graph"
+
+  },
+  "env": ".env"
+}

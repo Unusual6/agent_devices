@@ -1,0 +1,109 @@
+# Equipment metadata for plate washer
+
+name: plate-washer
+description: 洗板机（Plate Washer / LHC）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "LHCApp"
+  app_file: "LHCApp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/LHCApp.py)
+iot_config:
+  productKey: "AthdQ6TRDDPmKMdB"
+  devCode: "LHC"
+  port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+services:
+  - executeDeviceService: "执行洗板服务"
+  - get_status: "获取设备状态"
+
+event_handlers:
+  wash_complete: "洗板完成回调"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 洗板
+  - 洗涤
+  - 洗板机
+
+primary_keywords:
+  - 洗板
+  - 洗涤
+  - plate washer
+  - 洗板机
+  - PBS洗涤
+  - ELISA洗板
+  - 洗板次数
+
+secondary_keywords:
+  - PBST
+  - TBST
+  - 浸泡
+  - 拍干
+  - 残余体积
+  - 96孔板洗涤
+
+categories:
+  - 洗涤
+  - ELISA辅助
+
+conflicting_equipment: []
+
+typical_experiments:
+  - ELISA洗板
+  - 细胞洗涤
+  - 蛋白结合后洗涤
+  - 免疫荧光洗板
+
+# Parameter assignment rules
+parameter_rules:
+  purpose:
+    type: keyword_inference
+    rules:
+      - keywords: ["ELISA", "elisa"]
+        value: "elisa_wash"
+      - keywords: ["细胞", "cell"]
+        value: "cell_wash"
+      - keywords: ["结合", "binding"]
+        value: "binding_wash"
+    default: "general_wash"
+
+  wash_cycles:
+    type: extracted_or_default
+    default: 3
+    note: "Typical wash cycles: 3-5"
+
+  wash_buffer:
+    type: conditional_default
+    depends_on: "purpose"
+    defaults:
+      elisa_wash: "PBST (PBS + 0.05% Tween-20)"
+      cell_wash: "PBS"
+      binding_wash: "TBST"
+    fallback: "PBS"
+
+  volume_per_well:
+    type: default_value
+    default: "300 μl"
+    note: "Standard volume for 96-well plate"
+
+  soak_time:
+    type: default_value
+    default: "30 s"
+
+  residual_volume:
+    type: default_value
+    default: "50 μl"
+    note: "Residual volume after washing for 96-well plate"
+
+  plate_type:
+    type: default_value
+    default: "96-well"

@@ -1,0 +1,126 @@
+# Equipment metadata for flow cytometer
+
+name: flow-cytometer
+description: 流式细胞仪（Flow Cytometer）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "FlowApp"
+  app_file: "Flowapp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/Flowapp.py)
+iot_config:
+  productKey: "TaXnsWB6Z7jpedn2"
+  devCode: "CBA8"
+  port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+services:
+  - start: "启动流式细胞仪检测"
+  - get_status: "获取设备状态"
+
+event_handlers:
+  flowcytometryDataSave: "流式细胞仪数据保存完成回调"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 流式
+  - FACS
+  - 分选
+
+primary_keywords:
+  - 流式细胞术
+  - flow cytometry
+  - FACS
+  - 流式检测
+  - 细胞分选
+  - 荧光标记
+  - 流式细胞仪
+
+secondary_keywords:
+  - 细胞周期
+  - 细胞凋亡
+  - 免疫分型
+  - 单细胞分析
+  - 荧光染料
+  - CD标记
+  - FITC
+  - PE
+  - APC
+
+categories:
+  - 细胞分析
+  - 分选
+
+conflicting_equipment: []
+
+typical_experiments:
+  - T细胞亚群分析
+  - 细胞周期检测
+  - 细胞凋亡分析
+  - 干细胞分选
+  - 免疫表型分析
+
+# Parameter assignment rules
+parameter_rules:
+  experiment_purpose:
+    type: keyword_inference
+    rules:
+      - keywords: ["细胞周期", "cell cycle"]
+        value: "cell_cycle"
+      - keywords: ["细胞凋亡", "apoptosis"]
+        value: "apoptosis"
+      - keywords: ["免疫分型", "immunophenotyping"]
+        value: "immunophenotyping"
+      - keywords: ["分选", "sorting"]
+        value: "cell_sorting"
+    default: "flow_analysis"
+
+  mode:
+    type: keyword_inference
+    rules:
+      - keywords: ["分选", "sorting", "FACS"]
+        value: "sorting"
+      - keywords: ["检测", "analysis", "分析"]
+        value: "analysis"
+    default: "analysis"
+
+  fluorochromes:
+    type: extracted_list
+    default: ["FITC"]
+    note: "Extract from text, e.g., FITC, PE, APC"
+
+  markers:
+    type: extracted_list
+    default: []
+    note: "Cell surface markers, e.g., CD3, CD4, CD8"
+
+  viability_dye:
+    type: keyword_inference
+    rules:
+      - keywords: ["DAPI", "死活", "viability"]
+        value: "DAPI"
+      - keywords: ["PI", "碘化丙啶"]
+        value: "PI"
+    default: "none"
+
+  cell_concentration:
+    type: default_value
+    default: "1×10^6 cells/mL"
+    note: "Optimal concentration for flow cytometry"
+
+  events_to_collect:
+    type: default_value
+    default: 10000
+    note: "Number of events to collect"
+
+  lasers:
+    type: conditional_default
+    depends_on: "fluorochromes"
+    note: "Automatically determined based on fluorochromes"

@@ -1,0 +1,78 @@
+# Equipment metadata for spectrophotometer
+
+name: spectrophotometer
+description: 分光光度计（Spectrophotometer / Nanodrop）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "SpectrometerApp"
+  app_file: "spectrometerApp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/spectrometerApp.py)
+iot_config:
+  productKey: "KnDb4bYcEiinQy4H"
+  devCode: "3900"
+  port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+services:
+  - start: "启动分光光度计检测"
+  - startupSelftest: "设备启动自检"
+  - baselineCalibrate: "基线校准"
+  - placeReferenceSample: "放置参考样品"
+  - placeTestSample: "放置测试样品"
+  - get_status: "获取设备状态"
+
+# Device state flags
+state_flags:
+  - selftest: "自检完成"
+  - standard: "基线校准完成"
+  - placeReferenceSample: "参考样品就位"
+  - placeTestSample: "测试样品就位"
+  - qdone: "数据处理完成"
+
+event_handlers:
+  spectrometerDataSave: "分光光度计数据保存完成回调"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 分光光度计
+  - Nanodrop
+  - 比色皿
+  - A260
+
+primary_keywords:
+  - 分光光度计
+  - Nanodrop
+  - spectrophotometer
+  - 比色皿
+  - OD260
+  - OD280
+  - A260/A280
+
+secondary_keywords:
+  - 核酸浓度
+  - 蛋白浓度
+  - 紫外吸收
+  - 260nm
+  - 280nm
+  - 230nm
+  - 纯度比
+
+categories:
+  - 光学检测
+  - 吸光度（比色皿）
+
+conflicting_equipment:
+  - microplate-reader
+
+typical_experiments:
+  - 核酸浓度测定
+  - 蛋白浓度测定
+  - 纯度检测

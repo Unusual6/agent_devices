@@ -1,0 +1,140 @@
+# Equipment metadata for ZuoFei liquid handler
+
+name: zuofei-liquid-handler
+description: 昨非移液站（ZuoFei Liquid Handler）实验参数解析与执行引擎
+
+# Resource Code - Device App implementation
+resource_code:
+  app_module: "app"
+  app_class: "ZuofeiApp"
+  app_file: "zuofeiApp.py"
+  shared_dependencies:
+    - "shared/DeviceApp.py"
+    - "shared/gatewaySDKV2.py"
+    - "shared/MqttClient.py"
+
+# IoT Device Connection Info (from sdk/zuofeiApp.py)
+iot_config:
+  productKey: "rx8HhkWQ337sCAFB"
+  devCode: "Y879"
+  port: 18831
+  serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services (from zuofeiApp.py cmdInfo)
+services:
+  - start: "启动移液程序"
+  - stop: "停止移液"
+  - getlist: "获取程序列表"
+  - select_exe: "选择执行程序"
+  - check_status: "检查设备状态"
+
+# Device status codes
+status_codes:
+  1: "设备停止"
+  -1: "设备未启动"
+  0: "设备运行中"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 移液
+  - 分液
+  - 加样
+
+primary_keywords:
+  - 移液
+  - 分液
+  - 液体处理
+  - 移液站
+  - 自动化移液
+  - 梯度稀释
+  - 加样
+  - 移液工作站
+  - liquid handler
+
+secondary_keywords:
+  - 吸头
+  - 混合
+  - 吹打
+  - 转移
+  - 稀释
+  - 分装
+  - 孔板
+  - 96孔板
+
+categories:
+  - 液体处理
+  - 自动化
+
+conflicting_equipment: []
+
+typical_experiments:
+  - ELISA加样
+  - 梯度稀释
+  - 样品分装
+  - 液体混合
+  - 孔板复制
+
+# Parameter assignment rules
+parameter_rules:
+  purpose:
+    type: keyword_inference
+    rules:
+      - keywords: ["梯度稀释", "serial dilution"]
+        value: "serial_dilution"
+      - keywords: ["加样", "dispensing", "添加到"]
+        value: "plate_dispensing"
+      - keywords: ["转移", "transfer"]
+        value: "liquid_transfer"
+      - keywords: ["混合", "mixing", "吹打"]
+        value: "mixing"
+      - keywords: ["分装", "aliquot"]
+        value: "aliquoting"
+    default: "liquid_transfer"
+
+  volume:
+    type: extracted_or_default
+    default: "100 μl"
+    note: "Extract volume from text (μl or ml)"
+
+  transfer_mode:
+    type: keyword_inference
+    rules:
+      - keywords: ["整列", "column"]
+        value: "column"
+      - keywords: ["整行", "row"]
+        value: "row"
+      - keywords: ["全板", "full plate", "所有孔"]
+        value: "full_plate"
+      - keywords: ["单个", "single"]
+        value: "single"
+    default: "single"
+
+  pipetting_mode:
+    type: keyword_inference
+    rules:
+      - keywords: ["快速", "fast"]
+        value: "fast"
+      - keywords: ["精确", "precise", "准确"]
+        value: "precise"
+      - keywords: ["粘性", "viscous"]
+        value: "viscous"
+    default: "precise"
+
+  tip_type:
+    type: conditional_default
+    depends_on: "volume"
+    defaults:
+      "≤10 μl": "10 μl tip"
+      "≤200 μl": "200 μl tip"
+      "≤1000 μl": "1000 μl tip"
+    fallback: "200 μl tip"
+
+  mix_cycles:
+    type: default_value
+    default: 0
+    note: "0 = no mixing, typically 3-5 times"
+
+  speed:
+    type: default_value
+    default: "medium"
+    note: "slow, medium, fast"

@@ -1,0 +1,98 @@
+# Equipment metadata for centrifuge
+
+name: centrifuge
+description: 离心机（Centrifuge）实验参数解析与执行引擎
+
+# IoT Device Connection Info
+# TODO: Add IoT configuration when SDK App is available
+# iot_config:
+#   productKey: "TBD"
+#   devCode: "TBD"
+#   port: 18831
+#   serverIp: "${O_DEVICES_SERVER_IP}"
+
+# Available services
+# TODO: Define services when SDK App is available
+# services:
+#   - start: "启动离心程序"
+#   - stop: "停止离心"
+#   - get_status: "获取设备状态"
+
+# Quick keywords for Phase 1 fast screening
+quick_keywords:
+  - 离心
+  - 离心机
+  - 上清
+  - 沉淀
+
+primary_keywords:
+  - 离心
+  - 离心机
+  - centrifuge
+  - 离心管
+  - 转速
+  - rpm
+  - g值
+  - RCF
+
+secondary_keywords:
+  - 沉淀
+  - 上清
+  - 超速离心
+  - 冷冻离心
+  - 台式离心
+  - 甩平转子
+  - 角转子
+
+categories:
+  - 分离
+  - 沉降
+
+conflicting_equipment: []
+
+typical_experiments:
+  - 细胞收集
+  - 蛋白沉淀
+  - 核酸提取
+  - 亚细胞组分分离
+  - 密度梯度离心
+
+# Parameter assignment rules
+parameter_rules:
+  purpose:
+    type: keyword_inference
+    rules:
+      - keywords: ["取上清", "收集上清", "上清"]
+        value: "collect_supernatant"
+      - keywords: ["收集细胞", "沉淀", "收细胞"]
+        value: "collect_pellet"
+      - keywords: ["密度梯度", "ficoll", "percoll"]
+        value: "density_gradient"
+    default: "collect_supernatant"
+
+  speed:
+    type: conditional_default
+    depends_on: "purpose"
+    defaults:
+      collect_pellet: {value: 300, unit: "×g"}
+      collect_supernatant: {value: 3000, unit: "×g"}
+      density_gradient: {value: "depends on medium", unit: "×g"}
+    fallback: {value: 3000, unit: "×g"}
+
+  duration:
+    type: default_value
+    default: "10 min"
+
+  temperature:
+    type: default_value
+    default: "4°C"
+    note: "Default temperature is 4°C for protein/nucleic acid work"
+
+  brake:
+    type: conditional_default
+    depends_on: "purpose"
+    rules:
+      - condition: "density_gradient"
+        value: "off"
+        note: "Brake must be OFF for density gradient centrifugation"
+    default: "on"
