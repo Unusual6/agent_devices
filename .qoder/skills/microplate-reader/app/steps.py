@@ -63,11 +63,12 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
             target=app.init, args=(device_alias,), daemon=True
         )
         init_thread.start()
-        print("====params====",params)
+        connected = app.wait_until_connected(timeout=15)
         # 等待设备上线
-        if not app.wait_until_online(timeout=15):
+        if not connected:
             return {
                 "success": False,
+                "connected": connected,
                 "device": device_name,
                 "params": params,
                 "result": None,
@@ -76,16 +77,17 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
 
         print(f"[steps] 酶标仪 {device_alias} 已上线")
 
-        # ── 3. 重置状态，准备接收回调 ────────────────────────
-        with app.state.lock:
-            app.state.elisa_url = None
-            app.state.current_exam_id = params.get("exam_id")
 
-        # ── 4. 发送实验参数到设备 ────────────────────────────
+        # ── 3. 发送实验参数到设备 ────────────────────────────
         # 构建设备可识别的参数格式
         service_params = _build_service_params(params)
         print(f"[steps] 发送实验参数: {service_params}")
-        app.sendService(device_alias, service_params["wavelengthPrimary"])
+        app.sendService(device_alias, service_params)
+
+        # ── 4. 重置状态，准备接收回调 ────────────────────────
+        with app.state.lock:
+            app.state.elisa_url = None
+            app.state.current_exam_id = service_params.get("examId")
 
         # ── 5. 等待数据中台完成回调 ──────────────────────────
         # elisaDataSave 事件会设置 state.elisa_url
@@ -103,6 +105,7 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
         if elisa_url is None:
             return {
                 "success": False,
+                "connected": connected,
                 "device": device_name,
                 "params": params,
                 "result": None,
@@ -112,6 +115,7 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
         if elisa_url == "error":
             return {
                 "success": False,
+                "connected": connected,
                 "device": device_name,
                 "params": params,
                 "result": None,
@@ -121,6 +125,7 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
         print(f"[steps] 酶标仪实验完成，数据 URL: {elisa_url}")
         return {
             "success": True,
+            "connected": connected,
             "device": device_name,
             "params": params,
             "result": {
@@ -136,6 +141,7 @@ def run(params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
         print(f"[steps] 酶标仪执行异常: {e}")
         return {
             "success": False,
+            "connected": connected,
             "device": device_name,
             "params": params,
             "result": None,
@@ -164,7 +170,7 @@ def _build_service_params(params: dict) -> dict:
         # 处理 "450 nm" 或 450 两种格式
         if isinstance(wl, str):
             wl = wl.replace(" nm", "").strip()
-        service_params["wavelengthPrimary"] = int(wl) if wl else 450
+        service_params["warelength"] = int(wl) if wl else 450
 
     if "wavelength_reference" in params:
         wl = params["wavelength_reference"]
@@ -270,7 +276,6 @@ def check_device_online(
         print(f"[check_online]   devCode:  {CONFIG[device_alias].get('devCode','')[:20]}...")
 
         app = ElisaApp()
-        print(server_ip)
         init_thread = threading.Thread(
             target=app.init, args=(device_alias,), daemon=True
         )
@@ -359,7 +364,7 @@ def main():
 
     result = check_device_online(args.device, timeout=args.timeout)
 
-    print(f"检测结果1")
+    print(f"检测结果")
     print(f"{'='*50}")
     print(f"设备:     {result['device']}")
     print(f"在线:     {'✅ 是' if result['online'] else '❌ 否'}")

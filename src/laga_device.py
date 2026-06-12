@@ -6,8 +6,7 @@ Prevents hallucination by limiting LLM choices to devices registered in .qoder/s
 Flow:
   1. Agent_node:        rule-based keyword matching → LLM validation (constrained pool)
   2. human_confirm_node: HITL — confirm or modify matched devices + params (y/n/corrections)
-  3. connect_server:    connect to device server
-  4. run_device:        generic device execution
+  3. run_device:        generic device execution
 
 Key features:
   - Phase 1: EquipmentMatcher keyword scoring — fast, deterministic, zero hallucination
@@ -70,15 +69,14 @@ class ProgramState(BaseModel):
     experiment_plan: Optional[str] = Field(
         default=None, description="Serialized ExperimentPlan JSON"
     )
-    equipment_params: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Extracted params for the primary equipment",
-    )
     all_params: Dict[str, Dict[str, Any]] = Field(
         default_factory=dict,
         description="Per-device extracted params (keyed by equipment name)",
     )
-
+    all_results: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-device execution results (keyed by equipment name)",
+    )
     # Human-in-the-loop
     human_confirmed: bool = Field(
         default=False, description="Human has confirmed the device/param plan"
@@ -180,10 +178,10 @@ def _populate_params_and_plan(
     all_params: dict[str, dict] = {}
     for name, detail in details.items():
         params = _loader.extract_params(user_input, detail)
+        params['examId'] = state.thread_id
         if params:
             all_params[name] = params
     state.all_params = all_params
-    state.equipment_params = all_params.get(equipment_names[0], {}) if equipment_names else {}
 
     state.experiment_plan = json.dumps({
         "raw_input": user_input,
@@ -232,10 +230,28 @@ def _format_confirm_display(state: ProgramState) -> str:
         lines.append("")
 
     lines.append(_HL)
-    lines.append("输入 y 确认  /  n 拒绝  /  或输入新设备列表修改（逗号分隔）")
+    lines.append("输入 y 确认  /  n 拒绝  /  或输入修正内容:")
+    lines.append("  例: microplate-reader|wavelength_primary=570,centrifuge|speed=5000")
     lines.append("> ")
 
     return "\n".join(lines)
+
+
+def _try_parse_value(v: str):
+    """尝试将字符串值转为 int / float / bool，失败则原样返回。"""
+    if v.lower() in ("true", "yes"):
+        return True
+    if v.lower() in ("false", "no"):
+        return False
+    try:
+        return int(v)
+    except ValueError:
+        pass
+    try:
+        return float(v)
+    except ValueError:
+        pass
+    return v
 
 
 def _apply_human_corrections(
@@ -243,57 +259,92 @@ def _apply_human_corrections(
 ) -> None:
     """解析人工修正输入：提取设备名 + 可选参数覆盖。
 
-    格式:
-      "centrifuge,microplate-reader"         → 替换设备列表
-      "centrifuge;speed=5000,temp=4"          → 替换设备 + 覆盖参数
-      "centrifuge,microplate-reader|speed=5"  → 多设备 + 覆盖首个设备参数（| 分隔）
+    格式（逗号分隔多设备，| 或 ; 分隔设备名与参数）:
+      "centrifuge,microplate-reader"
+          → 仅替换设备列表
+      "centrifuge|speed=5000,microplate-reader"
+          → 离心机覆盖 speed=5000，酶标仪用默认参数
+      "centrifuge|speed=5000,temp=4,microplate-reader|wavelength_primary=570"
+          → 各设备各自覆盖不同参数
+      "centrifuge;speed=5000"
+          → ; 是 | 的别名，等价于 centrifuge|speed=5000
     """
     corrections = corrections.strip()
 
-    # 分离参数覆盖（| 之后的部分）
-    if "|" in corrections:
-        equip_part, param_part = corrections.split("|", 1)
-    elif ";" in corrections:
-        equip_part, param_part = corrections.split(";", 1)
-    else:
-        equip_part = corrections
-        param_part = ""
+    # ── 1. 逐段解析：设备名 + 可选参数 ──────────────────
+    # 每段格式:  device_name  或  device_name|key=val,key=val
+    per_device_overrides: dict[str, dict[str, str]] = {}
+    raw_names: list[str] = []
 
-    # 解析设备名
-    raw_names = [n.strip() for n in equip_part.split(",") if n.strip()]
+    for segment in corrections.split(","):
+        segment = segment.strip()
+        if not segment:
+            continue
+
+        # | 或 ; 分隔设备名与参数
+        sep_pos = -1
+        for sep in ("|", ";"):
+            pos = segment.find(sep)
+            if pos != -1:
+                sep_pos = pos
+                break
+
+        if sep_pos != -1:
+            name_part = segment[:sep_pos].strip()
+            param_part = segment[sep_pos + 1:].strip()
+        else:
+            name_part = segment
+            param_part = ""
+
+        raw_names.append(name_part)
+
+        # 解析该设备的参数覆盖
+        if param_part:
+            overrides: dict[str, str] = {}
+            for pair in param_part.split(","):
+                pair = pair.strip()
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    overrides[k.strip()] = v.strip()
+            if overrides:
+                per_device_overrides[name_part] = overrides
+
+    # ── 2. 校验设备名 ────────────────────────────────
     new_names = _validate_equipment_names(raw_names, registry)
     rejected = [n for n in raw_names if n not in registry]
     if rejected:
         print(f"[human_confirm] ⚠️ 无效设备名已忽略: {rejected}")
-
     if not new_names:
         print("[human_confirm] ⚠️ 没有有效设备名，保持原匹配不变")
         return
 
-    # 重新提取参数
+    # ── 3. 重新提取参数（全量重建） ────────────────────
     user_input = state.messages[-1].content if state.messages else ""
     _populate_params_and_plan(state, str(user_input), new_names, "human_corrected")
 
-    # 应用参数覆盖
-    if param_part:
-        overrides: dict[str, str] = {}
-        for pair in param_part.split(","):
-            pair = pair.strip()
-            if "=" in pair:
-                k, v = pair.split("=", 1)
-                overrides[k.strip()] = v.strip()
-        if overrides:
-            # 覆盖到主设备的参数
-            primary = state.equipment_params.copy()
-            primary.update(overrides)
-            state.equipment_params = primary
-            if state.equipment_names:
-                state.all_params[state.equipment_names[0]] = primary
-            # 同步更新 experiment_plan
-            plan = json.loads(state.experiment_plan) if state.experiment_plan else {}
-            plan["all_params"] = dict(state.all_params)
-            plan["match_method"] = "human_corrected"
-            state.experiment_plan = json.dumps(plan, ensure_ascii=False)
+    # ── 4. 将用户覆盖应用到对应设备的 all_params ─────
+    if per_device_overrides:
+        for dev_name, overrides in per_device_overrides.items():
+            if dev_name in state.all_params:
+                # 自动类型转换：尝试把字符串值转为数值
+                converted: dict[str, Any] = {}
+                for k, v in overrides.items():
+                    converted[k] = _try_parse_value(v)
+                state.all_params[dev_name].update(converted)
+                print(
+                    f"[human_confirm] 🔄 {dev_name} 参数覆盖: {converted}"
+                )
+            else:
+                # 设备名不在 all_params 中（可能被 _validate 过滤了）
+                print(
+                    f"[human_confirm] ⚠️ 设备 '{dev_name}' 无参数可覆盖，已忽略"
+                )
+
+        # 同步更新 experiment_plan
+        plan = json.loads(state.experiment_plan) if state.experiment_plan else {}
+        plan["all_params"] = dict(state.all_params)
+        plan["match_method"] = "human_corrected"
+        state.experiment_plan = json.dumps(plan, ensure_ascii=False)
 
     print(f"[human_confirm] 🔄 用户修正设备: {state.equipment_names}")
 
@@ -306,35 +357,39 @@ def human_confirm_node(state: ProgramState) -> ProgramState:
     用户输入:
       y / yes         → 确认，继续执行
       n / no          → 拒绝，终止实验
-      <设备列表>       → 替换设备（逗号分隔），可选参数覆盖
-                        例: centrifuge;speed=5000,temp=4
+      <修正内容>       → 修改设备/参数后重新展示确认界面，循环直到 y
+                        例: microplate-reader|wavelength_primary=570,centrifuge|speed=5000
     """
-    display = _format_confirm_display(state)
+    while True:
+        display = _format_confirm_display(state)
 
-    # LangGraph interrupt：图在此暂停，等待外部 Command(resume=...)
-    human_input = interrupt(display)
+        # LangGraph interrupt：图在此暂停，等待外部 Command(resume=...)
+        human_input = interrupt(display)
 
-    response = str(human_input).strip().lower()
+        response = str(human_input).strip().lower()
 
-    if response in ("y", "yes"):
-        state.human_confirmed = True
-        print(f"[human_confirm] ✅ 用户确认，设备: {state.equipment_names}")
+        if response in ("y", "yes"):
+            state.human_confirmed = True
+            print(f"[human_confirm] ✅ 用户确认，设备: {state.equipment_names}")
+            break
 
-    elif response in ("n", "no"):
-        state.human_confirmed = False
-        state.intent = "not_start"
-        print("[human_confirm] ❌ 用户拒绝，终止实验")
+        if response in ("n", "no"):
+            state.human_confirmed = False
+            state.intent = "not_start"
+            print("[human_confirm] ❌ 用户拒绝，终止实验")
+            break
 
-    elif response:
-        # 用户输入了修正内容
-        _apply_human_corrections(state, response, _matcher.registry)
-        state.human_confirmed = True
+        if response:
+            # 用户输入了修正内容 → 应用修改，循环回到展示界面
+            _apply_human_corrections(state, response, _matcher.registry)
+            print(f"[human_confirm] 🔄 修改已应用，重新展示确认界面...")
+            continue
 
-    else:
         # 空输入 → 默认拒绝
         state.human_confirmed = False
         state.intent = "not_start"
         print("[human_confirm] ⚠️ 空输入，默认拒绝")
+        break
 
     return state
 
@@ -439,7 +494,6 @@ def Agent_node(state: ProgramState, config) -> ProgramState:
             if selected:
                 _populate_params_and_plan(state, user_input, selected, "llm_selected")
                 print(f"[Agent_node] [LLM 选取] 设备: {selected}")
-                print(f"[Agent_node] [LLM 选取] 参数: {state.equipment_params}")
             else:
                 state.intent = "not_start"
                 print(f"[Agent_node] [LLM 选取] 未匹配到任何设备")
@@ -501,7 +555,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
     if state.created_at is None:
         state.created_at = int(time.time() * 1000)
 
-    all_results: dict[str, dict] = {}
+    # all_results: dict[str, dict] = {}
     SEP = chr(0x2500) * 40
 
     print(f"\n{SEP}")
@@ -519,7 +573,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
             if steps_module is None:
                 # No steps.py — fall back to simulated execution
                 print(f"[run_device] [{i}/{len(all_names)}] ⚠️ 无 steps.py，模拟执行")
-                all_results[device_name] = {
+                state.all_results[device_name] = {
                     "status": "simulated",
                     "params": params,
                 }
@@ -533,7 +587,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
                 )
             else:
                 result = steps_module.run(params)
-
+                state.connected = result.get("connected", False)
                 if result.get("success"):
                     result_data = result.get("result")
                     result_str = (
@@ -541,7 +595,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
                         if isinstance(result_data, (dict, list))
                         else str(result_data)
                     )
-                    all_results[device_name] = {
+                    state.all_results[device_name] = {
                         "status": "success",
                         "params": params,
                         "result": result_data,
@@ -558,7 +612,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
                 else:
                     # Device returned failure → abort the entire pipeline
                     error = result.get("error", "未知错误")
-                    all_results[device_name] = {
+                    state.all_results[device_name] = {
                         "status": "failed",
                         "error": str(error),
                     }
@@ -574,7 +628,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
                     break
 
         except Exception as e:
-            all_results[device_name] = {
+            state.all_results[device_name] = {
                 "status": "error",
                 "error": str(e),
             }
@@ -593,7 +647,7 @@ def run_device_node(state: ProgramState) -> ProgramState:
     state.finished_at = int(time.time() * 1000)
     state.connected = False
 
-    completed = sum(1 for r in all_results.values() if r.get("status") in ("success", "simulated"))
+    completed = sum(1 for r in state.all_results.values() if r.get("status") in ("success", "simulated"))
     print(f"\n{SEP}")
     print(f"[run_device] 执行完毕: {completed}/{len(all_names)} 成功")
     if state.error_message:
@@ -613,7 +667,7 @@ def route_after_agent(state: ProgramState) -> str:
 
 
 def route_after_human(state: ProgramState) -> str:
-    """After human confirm: confirmed → human_confirm, else → END."""
+    """After human confirm: confirmed → run_device, else → END."""
     if state.human_confirmed and state.intent == "start":
         return RUN_DEVICE_NODE
     return END
@@ -625,7 +679,7 @@ def build_graph() -> StateGraph:
     """Build the LangGraph workflow.
 
     Flow:
-      START → Agent → human_confirm → connect_server → run_device → END
+      START → Agent → human_confirm → run_device → END
 
     To add a new device: simply register it in .qoder/skills/.
     The dispatcher auto-discovers it via EquipmentRegistry.
